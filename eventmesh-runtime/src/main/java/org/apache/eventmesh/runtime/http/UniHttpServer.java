@@ -449,19 +449,33 @@ public class UniHttpServer {
                 return;
             }
             try {
-                handleGated(exchange, resolver, handler);
+                handleGated(exchange, resolver, handler, credential);
             } catch (RequestBodyException e) {
-                writeJson(exchange, e.status(), error(e.getMessage()));
+                writeBestEffort(exchange, e.status(), error(e.getMessage()));
+            } catch (IllegalArgumentException e) {
+                // #5485: bad client input (unknown enum value, malformed numeric param, ...) must
+                // answer 400 JSON, not bubble to the JDK server which drops the connection.
+                writeBestEffort(exchange, 400, error("bad request: " + e.getMessage()));
+            } catch (Exception e) {
+                // #5485: top-level catch — an uncaught handler exception used to close the
+                // connection with no response at all, so clients saw an empty reply.
+                writeBestEffort(exchange, 500, error("internal error: " + e));
             } finally {
                 releaseBytes(allowance);
             }
         });
     }
 
-    private void handleGated(HttpExchange exchange, TargetResolver resolver, GatedHandler handler)
+    private void handleGated(HttpExchange exchange, TargetResolver resolver, GatedHandler handler,
+        ControlPlaneCredential credential)
         throws IOException {
         GateTarget target = resolver.resolve(exchange);
         if (isControlPlanePath(exchange.getRequestURI().getPath())) {
+            // #5480: control-plane requests skip the data-plane gate; the caller's identity (when
+            // bound) is attached to the target so participant checks derive from it.
+            if (credential != null && credential.identity() != null) {
+                target.identity = credential.identity();
+            }
             handler.handle(exchange, target);
             return;
         }
@@ -483,47 +497,119 @@ public class UniHttpServer {
     }
 
     /**
-     * #5454: fail-closed control-plane authentication. The credential is compared in constant
-     * time; an unset token answers 503 so an operator can never expose the agent registry or
-     * another party's session stream by forgetting to configure one.
+     * #5480: the resolved control-plane credential. {@code identity == null} means the
+     * administrative token (full control, trusted operator); otherwise the credential is bound in
+     * the identity map and the caller <i>is</i> that principal — it may only act as itself.
      */
-    private boolean checkAdminCredential(HttpExchange exchange) throws IOException {
-        String token = adminToken;
-        if (token == null || token.isEmpty()) {
-            writeJson(exchange, 503, error("agent/session control plane is fail-closed: set -D"
-                + ADMIN_TOKEN_PROPERTY + "=<secret> to enable it"));
-            return false;
-        }
-        String header = exchange.getRequestHeaders().getFirst("Authorization");
-        if (!constantTimeEquals("Bearer " + token, header)) {
-            log.warn("control-plane request rejected from {}: {} requires the control-plane credential",
-                exchange.getRemoteAddress(), exchange.getRequestURI().getPath());
-            writeJson(exchange, 401, error("unauthorized: the agent/session control plane requires "
-                + "Authorization: Bearer <" + ADMIN_TOKEN_PROPERTY + ">"));
-            return false;
-        }
-        return true;
+    private record ControlPlaneCredential(
+        org.apache.eventmesh.runtime.security.gate.IdentityResolver.Identity identity) {
     }
 
     /**
-     * #5454: a session may only be read, written or torn down by one of its participants
+     * #5454/#5480: fail-closed control-plane authentication. Two credential classes are accepted:
+     * <ol>
+     *   <li>the administrative token — full control, trusted operator;</li>
+     *   <li>a credential bound in the {@code -Deventmesh.security.identities} map — a per-client /
+     *       per-agent credential whose principal is the bound {@code clientId}. This is what
+     *       first-party SDK clients and agent runtimes present, so end users never need the admin
+     *       token to open a session or register an agent.</li>
+     * </ol>
+     * Anything else is rejected; when no control-plane credential is configured at all the plane
+     * is fail-closed (503). Comparisons are constant-time.
+     *
+     * @return the credential, or {@code null} when the request was rejected (response written)
+     */
+    private ControlPlaneCredential resolveControlPlaneCredential(HttpExchange exchange) throws IOException {
+        String header = exchange.getRequestHeaders().getFirst("Authorization");
+        if (adminToken != null && !adminToken.isEmpty()
+            && constantTimeEquals("Bearer " + adminToken, header)) {
+            return new ControlPlaneCredential(null);
+        }
+        if (identityResolver != null) {
+            org.apache.eventmesh.runtime.security.gate.IdentityResolver.Identity identity =
+                identityResolver.resolve(header);
+            if (identity != null) {
+                return new ControlPlaneCredential(identity);
+            }
+        }
+        if (adminToken == null || adminToken.isEmpty()) {
+            if (identityResolver == null) {
+                writeJson(exchange, 503, error("agent/session control plane is fail-closed: set -D"
+                    + ADMIN_TOKEN_PROPERTY + "=<secret> or -D"
+                    + org.apache.eventmesh.runtime.security.gate.StaticIdentityResolver.IDENTITIES_PROPERTY
+                    + "=token=tenant[:client],... to enable it"));
+                return null;
+            }
+            // Per-client credentials are configured; an unknown one is simply unauthenticated.
+            writeJson(exchange, 401, error("unauthorized: unknown control-plane credential"));
+            return null;
+        }
+        log.warn("control-plane request rejected from {}: {} requires the control-plane credential",
+            exchange.getRemoteAddress(), exchange.getRequestURI().getPath());
+        writeJson(exchange, 401, error("unauthorized: the agent/session control plane requires "
+            + "Authorization: Bearer <" + ADMIN_TOKEN_PROPERTY + "> or a credential bound in "
+            + org.apache.eventmesh.runtime.security.gate.StaticIdentityResolver.IDENTITIES_PROPERTY));
+        return null;
+    }
+
+    /**
+     * #5454/#5480: a session may only be read, written or torn down by one of its participants
      * ({@code clientId} / {@code agentId} from the session record). Holding a valid control-plane
      * credential is not enough — otherwise any caller could replay another party's persisted
      * session chunks or inject into its stream.
+     *
+     * <p>#5480 lazy ownership for mode 2: a sessionId that was never opened through the matchmaker
+     * (mode-2 pub/sub keys are free-form) is claimed by its first *identity-bound* caller — the
+     * lite topic is also created lazily, so ownership follows the same pattern. Anonymous and
+     * admin callers never claim a session.</p>
      *
      * @return true when the caller may proceed; otherwise the response has been written
      */
     private boolean verifySessionParticipant(HttpExchange exchange, GateTarget target, String sessionId)
         throws IOException {
+        String path = exchange.getRequestURI().getPath();
+        // #5480: mode-2 session keys are free-form routing keys (lite topic created lazily), so a
+        // key that was never opened through the matchmaker is claimed by its first identity-bound
+        // caller; an admin (unbound) caller has full control over it. Mode-1 paths (stream/close)
+        // keep #5454's strict 404 — a session must have been opened by the matchmaker.
+        boolean mode2Path = path.startsWith("/session/publish/") || path.startsWith("/session/subscribe/");
         org.apache.eventmesh.runtime.session.SessionRegistry.SessionMeta meta = sessionMeta(sessionId);
         if (meta == null) {
+            if (mode2Path) {
+                String identityClient = target.identityClientId();
+                if (identityClient != null && registryForLazyClaim() != null) {
+                    registryForLazyClaim().putSession(sessionId, identityClient, null);
+                    log.info("mode-2 session lazily claimed: sessionId={} owner={}",
+                        sessionId, identityClient);
+                }
+                // admin (unbound) full control over mode-2 free-form keys
+                return true;
+            }
             writeJson(exchange, 404, error("no such session"));
             return false;
         }
-        String caller = participantOf(exchange, target);
-        if (caller == null) {
-            writeJson(exchange, 400, error("missing participant: supply clientId or agentId"));
-            return false;
+        // #5480: the authenticated principal wins over a caller-supplied id — a credential-bound
+        // caller is that identity, full stop. Only unbound (admin-token) callers may assert an id
+        // from the body/query, as #5454 allowed. A bound caller that claims a *different* id is
+        // rejected outright rather than silently corrected.
+        String caller;
+        String identityClient = target.identityClientId();
+        if (identityClient != null) {
+            String claimed = participantOf(exchange, target);
+            if (claimed != null && !claimed.equals(identityClient)) {
+                log.warn("control-plane request rejected: credential bound to {} claimed {}",
+                    identityClient, claimed);
+                writeJson(exchange, 403, error("clientId does not match the authenticated principal "
+                    + identityClient));
+                return false;
+            }
+            caller = identityClient;
+        } else {
+            caller = participantOf(exchange, target);
+            if (caller == null) {
+                writeJson(exchange, 400, error("missing participant: supply clientId or agentId"));
+                return false;
+            }
         }
         if (!caller.equals(meta.getClientId()) && !caller.equals(meta.getAgentId())) {
             log.warn("control-plane request rejected: {} is not a participant of session {}", caller, sessionId);
@@ -531,6 +617,11 @@ public class UniHttpServer {
             return false;
         }
         return true;
+    }
+
+    /** The registry to lazily register mode-2 session ownership into, or null when none is wired. */
+    private org.apache.eventmesh.runtime.session.SessionRegistry registryForLazyClaim() {
+        return matchmaker != null ? matchmaker.registry() : null;
     }
 
     /** The participant the caller claims to be: body {@code clientId}/{@code agentId}/{@code participantId}, else query. */
@@ -551,6 +642,27 @@ public class UniHttpServer {
             }
         }
         return null;
+    }
+
+    /**
+     * #5480: a credential-bound caller may only act as its own principal (the {@code clientId} the
+     * credential is bound to). Administrative (unbound) callers keep the legacy body-derived
+     * behavior. Applies to {@code agentId} / {@code clientId} identities alike: an agent runtime's
+     * per-agent credential is bound with {@code token=tenant:<agentId>}.
+     *
+     * @return false when the caller claimed someone else's identity (403 written)
+     */
+    private boolean assertSelfPrincipal(HttpExchange exchange, GateTarget target, String claimedId)
+        throws IOException {
+        String identityClient = target.identityClientId();
+        if (identityClient != null && claimedId != null && !claimedId.equals(identityClient)) {
+            log.warn("control-plane request rejected: credential bound to {} claimed {}",
+                identityClient, claimedId);
+            writeJson(exchange, 403, error("credential is bound to " + identityClient
+                + " and may not act as " + claimedId));
+            return false;
+        }
+        return true;
     }
 
     private org.apache.eventmesh.runtime.session.SessionRegistry.SessionMeta sessionMeta(String sessionId) {
@@ -1369,6 +1481,9 @@ public class UniHttpServer {
             writeJson(exchange, 400, error("missing 'agentId'"));
             return;
         }
+        if (!assertSelfPrincipal(exchange, target, agentId)) {
+            return;
+        }
         int capacity = body.has("capacity") ? body.get("capacity").asInt() : 100;
         List<String> caps = new java.util.ArrayList<>();
         if (body.has("capabilities") && body.get("capabilities").isArray()) {
@@ -1399,6 +1514,9 @@ public class UniHttpServer {
             writeJson(exchange, 400, error("missing 'agentId'"));
             return;
         }
+        if (!assertSelfPrincipal(exchange, target, agentId)) {
+            return;
+        }
         writeJson(exchange, agentRegistrar.ready(agentId) ? 200 : 404, ack("ok"));
     }
 
@@ -1415,6 +1533,9 @@ public class UniHttpServer {
         String agentId = text(body, "agentId");
         if (agentId == null) {
             writeJson(exchange, 400, error("missing 'agentId'"));
+            return;
+        }
+        if (!assertSelfPrincipal(exchange, target, agentId)) {
             return;
         }
         int activeSessions = body.has("activeSessions") ? body.get("activeSessions").asInt() : 0;
@@ -1435,6 +1556,9 @@ public class UniHttpServer {
             writeJson(exchange, 400, error("missing 'agentId'"));
             return;
         }
+        if (!assertSelfPrincipal(exchange, target, agentId)) {
+            return;
+        }
         agentRegistrar.unregister(agentId);
         writeJson(exchange, 200, ack("ok"));
     }
@@ -1450,6 +1574,17 @@ public class UniHttpServer {
         }
         JsonNode body = target.json();
         String clientId = text(body, "clientId");
+        // #5480: a bound credential opens a session as its own principal, never as a
+        // caller-supplied clientId.
+        String identityClient = target.identityClientId();
+        if (identityClient != null) {
+            if (clientId != null && !clientId.equals(identityClient)) {
+                writeJson(exchange, 403, error("clientId does not match the authenticated principal "
+                    + identityClient));
+                return;
+            }
+            clientId = identityClient;
+        }
         if (clientId == null) {
             writeJson(exchange, 400, error("missing 'clientId'"));
             return;

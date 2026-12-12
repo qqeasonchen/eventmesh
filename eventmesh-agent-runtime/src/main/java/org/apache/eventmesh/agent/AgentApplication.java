@@ -36,7 +36,8 @@ import lombok.extern.slf4j.Slf4j;
  * All config via {@code -D} system properties.
  *
  * <p>Config keys: {@code agent.runtime.url}, {@code agent.id}, {@code agent.heartbeat.intervalMs},
- * {@code agent.capacity}, {@code agent.conversation.maxHistory}, {@code llm.base.url},
+ * {@code agent.capacity}, {@code agent.conversation.maxHistory}, {@code agent.runtime.token}
+ * (#5480: bearer token for the runtime's fail-closed control plane), {@code llm.base.url},
  * {@code llm.api.key}, {@code llm.model}; connector tools via
  * {@code agent.tools.sink.<name>=<fqcn>} / {@code agent.tools.source.<name>=<fqcn>}
  * (+ {@code agent.tools.props.<name>.*}); event triggers via {@code agent.subscribe.topics} +
@@ -71,13 +72,18 @@ public class AgentApplication {
         String spiTools = System.getProperty("agent.tools.spi", "");
 
         // Step 1: register (gets the assigned agent-parent + client-reply-parent)
-        AgentControlClient control = new AgentControlClient(runtimeUrl);
+        // #5480: agent.runtime.token authenticates against the runtime's fail-closed control
+        // plane (-Deventmesh.security.adminToken). Without it an enforced runtime answers 401/503
+        // on /agent/* and the register below fails.
+        String runtimeToken = System.getProperty("agent.runtime.token", "");
+        AgentControlClient control = new AgentControlClient(runtimeUrl, runtimeToken);
         AgentControlClient.RegisterResult reg = control.register(agentId, List.of(llmModel), capacity);
         String agentParent = reg.parent();
         log.info("agent registered: agentId={} parent={} clientParent={}", agentId, agentParent, reg.clientParent());
 
         // Step 2: subscribe the agent's channel (with connector tools, if configured)
-        CloudEventsClient client = CloudEventsClient.builder().runtimeUrl(runtimeUrl).clientId(agentId).build();
+        CloudEventsClient client = CloudEventsClient.builder().runtimeUrl(runtimeUrl).clientId(agentId)
+            .bearerToken(runtimeToken).build();
         OpenAiLlmClient llm = new OpenAiLlmClient(llmBase, llmKey, llmModel);
         ConversationStore store = new ConversationStore(maxHistory, maxConversations);
         ToolRegistry tools = buildConnectorTools();
@@ -88,7 +94,7 @@ public class AgentApplication {
         CloudEventsClient triggerClient = null;
         if (!triggerTopics.isBlank()) {
             triggerClient = CloudEventsClient.builder().runtimeUrl(runtimeUrl)
-                .clientId(agentId + "-triggers").build();
+                .clientId(agentId + "-triggers").bearerToken(runtimeToken).build();
             for (String topic : triggerTopics.split(",")) {
                 String trimmed = topic.trim();
                 if (trimmed.isEmpty()) {

@@ -72,6 +72,9 @@ public class A2AClient implements AutoCloseable {
     private final long heartbeatIntervalMs;
     private final CloseableHttpClient httpClient;
 
+    /** #5482: optional bearer token for the gateway REST plane (Authorization header). */
+    private final String token;
+
     private volatile boolean started = false;
     private ScheduledExecutorService heartbeatExecutor;
     /**
@@ -90,11 +93,21 @@ public class A2AClient implements AutoCloseable {
         this.agentName = builder.agentName;
         this.agentCard = builder.agentCard;
         this.heartbeatIntervalMs = builder.heartbeatIntervalMs;
+        this.token = builder.token;
+        // #5482: sane defaults — socket timeout 0 means "block forever" (a hung gateway wedged
+        // the client), and the pool's default 2-per-route cap starved once a few responses
+        // went unconsumed. 30s socket / 10s connect / 20-per-route keeps a stuck call failing
+        // fast instead of leaking a thread.
         RequestConfig config = RequestConfig.custom()
             .setConnectTimeout(10_000)
-            .setSocketTimeout(builder.socketTimeoutMs)
+            .setSocketTimeout(builder.socketTimeoutMs > 0 ? builder.socketTimeoutMs : 30_000)
+            .setConnectionRequestTimeout(10_000)
             .build();
-        this.httpClient = HttpClients.custom().setDefaultRequestConfig(config).build();
+        this.httpClient = HttpClients.custom()
+            .setDefaultRequestConfig(config)
+            .setMaxConnPerRoute(20)
+            .setMaxConnTotal(50)
+            .build();
     }
 
     public static Builder builder() {
@@ -139,27 +152,42 @@ public class A2AClient implements AutoCloseable {
     // =========================================================================
 
     public void registerAgentCard() throws Exception {
-        String[] parts = agentName.split("/");
-        String orgId = parts.length >= 1 ? parts[0] : "default";
-        String unitId = parts.length >= 2 ? parts[1] : "default";
-        String agentId = parts.length >= 3 ? parts[2] : agentName;
-
-        String url = String.format("%s/a2a/cards/card/%s/%s/%s", gatewayUrl, orgId, unitId, agentId);
+        // #5482: register against the REAL gateway route (POST /a2a/agents, body = AgentCard,
+        // id = card.name). The old /a2a/cards/card/{org}/{unit}/{agent} route never existed in
+        // the shipped handler — registration always failed with 404 on a stock runtime.
+        String url = gatewayUrl + "/a2a/agents";
         String body = objectMapper.writeValueAsString(agentCard);
 
         HttpPost post = new HttpPost(url);
         post.setHeader("Content-Type", "application/json");
+        if (token != null) {
+            post.setHeader("Authorization", "Bearer " + token);
+        }
         post.setEntity(new StringEntity(body, StandardCharsets.UTF_8));
 
-        HttpResponse response = httpClient.execute(post);
-        int statusCode = response.getStatusLine().getStatusCode();
+        int statusCode = executeAndConsume(post);
         if (statusCode >= 400) {
-            String respBody = response.getEntity() != null
-                ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
-                : "";
-            throw new RuntimeException("Failed to register agent card: " + statusCode + " " + respBody);
+            throw new RuntimeException("Failed to register agent card: HTTP " + statusCode
+                + " — register via POST /a2a/agents on the A2A gateway port");
         }
         log.info("AgentCard registered: {} -> {}", agentName, statusCode);
+    }
+
+    /**
+     * #5482: execute a request and ALWAYS consume + close the response entity. The previous
+     * code left responses unconsumed on register/heartbeat/cancel, which exhausted the pool's
+     * 2-per-route slots and made later calls block forever.
+     *
+     * @return the HTTP status code
+     */
+    private int executeAndConsume(org.apache.http.client.methods.HttpUriRequest request) throws Exception {
+        try (org.apache.http.client.methods.CloseableHttpResponse response = httpClient.execute(request)) {
+            if (response.getEntity() != null) {
+                // Drain + close the entity so the connection returns to the pool.
+                EntityUtils.consume(response.getEntity());
+            }
+            return response.getStatusLine().getStatusCode();
+        }
     }
 
     // =========================================================================
@@ -178,22 +206,25 @@ public class A2AClient implements AutoCloseable {
 
     private void sendHeartbeat() {
         try {
-            String[] parts = agentName.split("/");
-            String orgId = parts.length >= 1 ? parts[0] : "default";
-            String unitId = parts.length >= 2 ? parts[1] : "default";
-            String agentId = parts.length >= 3 ? parts[2] : agentName;
-
-            Map<String, String> body = new HashMap<>();
-            body.put("orgId", orgId);
-            body.put("unitId", unitId);
-            body.put("agentId", agentId);
-
-            HttpPost post = new HttpPost(gatewayUrl + "/a2a/heartbeat");
+            // #5482: the old /a2a/heartbeat route never existed on the shipped gateway; the
+            // real liveness contract is POST /a2a/agents/{agentId}/heartbeat (see A2AGatewayHttpHandler).
+            HttpPost post = new HttpPost(gatewayUrl + "/a2a/agents/" + agentName + "/heartbeat");
             post.setHeader("Content-Type", "application/json");
-            post.setEntity(new StringEntity(objectMapper.writeValueAsString(body), StandardCharsets.UTF_8));
+            if (token != null) {
+                post.setHeader("Authorization", "Bearer " + token);
+            }
+            post.setEntity(new StringEntity("{}", StandardCharsets.UTF_8));
 
-            httpClient.execute(post);
-            log.debug("Heartbeat sent for agent: {}", agentName);
+            int status = executeAndConsume(post);
+            if (status == 404) {
+                // the agent went stale (liveness expired) or was deregistered — re-register
+                // so heartbeats keep the card alive across a long-lived client.
+                registerAgentCard();
+            } else if (status >= 400) {
+                log.warn("Heartbeat rejected for agent {}: HTTP {}", agentName, status);
+            } else {
+                log.debug("Heartbeat sent for agent: {}", agentName);
+            }
         } catch (Exception e) {
             log.warn("Heartbeat failed: {}", e.getMessage());
         }
@@ -226,20 +257,17 @@ public class A2AClient implements AutoCloseable {
         }
         String body = objectMapper.writeValueAsString(bodyMap);
 
-        HttpPost post = new HttpPost(gatewayUrl + "/a2a/tasks?mode=async");
+        // #5482: the gateway decides sync/async from the BODY "sync" field, not a mode= query
+        // parameter (the old ?mode=sync was silently ignored → every call returned 202 + a
+        // taskId that sendTaskSync then failed to parse as a completed result).
+        HttpPost post = new HttpPost(gatewayUrl + "/a2a/tasks");
         post.setHeader("Content-Type", "application/json");
+        if (token != null) {
+            post.setHeader("Authorization", "Bearer " + token);
+        }
         post.setEntity(new StringEntity(body, StandardCharsets.UTF_8));
 
-        HttpResponse response = httpClient.execute(post);
-        int statusCode = response.getStatusLine().getStatusCode();
-        String respBody = response.getEntity() != null
-            ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
-            : "";
-
-        if (statusCode >= 400) {
-            throw new RuntimeException("Task submission failed: " + statusCode + " " + respBody);
-        }
-
+        String respBody = executeForBody(post);
         TaskResult result = objectMapper.readValue(respBody, TaskResult.class);
         return result.getTaskId();
     }
@@ -248,41 +276,57 @@ public class A2AClient implements AutoCloseable {
         Map<String, Object> bodyMap = new HashMap<>();
         bodyMap.put("targetAgent", targetAgent);
         bodyMap.put("message", message);
+        bodyMap.put("sync", true);
         if (parentTaskId != null) {
             bodyMap.put("parentTaskId", parentTaskId);
         }
         String body = objectMapper.writeValueAsString(bodyMap);
 
-        HttpPost post = new HttpPost(gatewayUrl + "/a2a/tasks?mode=sync");
+        // #5482: see sendTaskAsync — sync is requested via the body's "sync" field.
+        HttpPost post = new HttpPost(gatewayUrl + "/a2a/tasks");
         post.setHeader("Content-Type", "application/json");
+        if (token != null) {
+            post.setHeader("Authorization", "Bearer " + token);
+        }
         post.setEntity(new StringEntity(body, StandardCharsets.UTF_8));
 
-        HttpResponse response = httpClient.execute(post);
-        int statusCode = response.getStatusLine().getStatusCode();
-        String respBody = response.getEntity() != null
-            ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
-            : "";
-
-        if (statusCode >= 400) {
-            throw new RuntimeException("Task submission failed: " + statusCode + " " + respBody);
-        }
-
+        String respBody = executeForBody(post);
         return objectMapper.readValue(respBody, TaskResult.class);
+    }
+
+    /**
+     * #5482: execute and fully consume the response, returning the body (non-2xx throws with
+     * the status + body for diagnosis). Replaces the duplicated execute/toString blocks.
+     */
+    private String executeForBody(org.apache.http.client.methods.HttpUriRequest request) throws Exception {
+        try (org.apache.http.client.methods.CloseableHttpResponse response = httpClient.execute(request)) {
+            String respBody = response.getEntity() != null
+                ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
+                : "";
+            int statusCode = response.getStatusLine().getStatusCode();
+            if (statusCode >= 400) {
+                throw new RuntimeException("Task operation failed: HTTP " + statusCode + " " + respBody);
+            }
+            return respBody;
+        }
     }
 
     public TaskResult getTaskStatus(String taskId) throws Exception {
         HttpGet get = new HttpGet(gatewayUrl + "/a2a/tasks/" + taskId);
-        HttpResponse response = httpClient.execute(get);
-        String respBody = response.getEntity() != null
-            ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
-            : "";
+        if (token != null) {
+            get.setHeader("Authorization", "Bearer " + token);
+        }
+        String respBody = executeForBody(get);
         return objectMapper.readValue(respBody, TaskResult.class);
     }
 
     public boolean cancelTask(String taskId) throws Exception {
         HttpDelete delete = new HttpDelete(gatewayUrl + "/a2a/tasks/" + taskId);
-        HttpResponse response = httpClient.execute(delete);
-        return response.getStatusLine().getStatusCode() == 200;
+        if (token != null) {
+            delete.setHeader("Authorization", "Bearer " + token);
+        }
+        // #5482: response consumed + closed (see executeAndConsume) so the pool slot returns.
+        return executeAndConsume(delete) == 200;
     }
 
     /**
@@ -299,6 +343,9 @@ public class A2AClient implements AutoCloseable {
     public void streamTaskStatus(String taskId, SseEventConsumer consumer) throws Exception {
         HttpGet get = new HttpGet(gatewayUrl + "/a2a/tasks/" + taskId + "/stream");
         get.setHeader("Accept", "text/event-stream");
+        if (token != null) {
+            get.setHeader("Authorization", "Bearer " + token);
+        }
 
         HttpResponse response = httpClient.execute(get);
         int statusCode = response.getStatusLine().getStatusCode();
@@ -349,22 +396,27 @@ public class A2AClient implements AutoCloseable {
     }
 
     public List<String> listAgents() throws Exception {
+        // #5482: the gateway now really serves GET /a2a/agents — response shape is
+        // {"agents":[{"agentId":...,"name":...},...],"total":n} (see handleListAgents).
         HttpGet get = new HttpGet(gatewayUrl + "/a2a/agents");
-        HttpResponse response = httpClient.execute(get);
-        String respBody = response.getEntity() != null
-            ? EntityUtils.toString(response.getEntity(), StandardCharsets.UTF_8)
-            : "[]";
-        List<Map<String, Object>> cards = objectMapper.readValue(respBody,
-            new com.fasterxml.jackson.core.type.TypeReference<List<Map<String, Object>>>() {
+        if (token != null) {
+            get.setHeader("Authorization", "Bearer " + token);
+        }
+        String respBody = executeForBody(get);
+        java.util.Map<String, Object> envelope = objectMapper.readValue(respBody,
+            new com.fasterxml.jackson.core.type.TypeReference<java.util.Map<String, Object>>() {
             });
+        Object agents = envelope.get("agents");
         List<String> names = new ArrayList<>();
-        for (Map<String, Object> card : cards) {
-            Object name = card.get("name");
-            if (name == null) {
-                name = card.get("id");
-            }
-            if (name != null) {
-                names.add(name.toString());
+        if (agents instanceof List) {
+            for (Object o : (List<?>) agents) {
+                if (o instanceof Map) {
+                    Map<?, ?> card = (Map<?, ?>) o;
+                    Object name = card.get("agentId") != null ? card.get("agentId") : card.get("name");
+                    if (name != null) {
+                        names.add(name.toString());
+                    }
+                }
             }
         }
         return names;
@@ -447,7 +499,11 @@ public class A2AClient implements AutoCloseable {
         private String agentName;
         private AgentCard agentCard;
         private long heartbeatIntervalMs = 30_000L;
-        private int socketTimeoutMs = 0;
+        /** #5482: 0 means "use the client default" (30s) — 0 as an actual socket timeout is
+         * "block forever", which wedges the client on a hung gateway. */
+        private int socketTimeoutMs = 30_000;
+        /** #5482: bearer token for the gateway REST plane (Authorization: Bearer ...). */
+        private String token;
 
         public Builder gatewayUrl(String url) {
             this.gatewayUrl = url;
@@ -476,6 +532,12 @@ public class A2AClient implements AutoCloseable {
 
         public Builder socketTimeoutMs(int timeoutMs) {
             this.socketTimeoutMs = timeoutMs;
+            return this;
+        }
+
+        /** #5482: the token the gateway requires ({@code eventmesh.a2a.token} server-side). */
+        public Builder token(String token) {
+            this.token = token;
             return this;
         }
 

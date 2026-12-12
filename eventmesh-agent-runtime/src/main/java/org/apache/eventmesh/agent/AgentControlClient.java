@@ -40,11 +40,29 @@ import lombok.extern.slf4j.Slf4j;
 public class AgentControlClient {
 
     private final String runtimeUrl;
+    /** #5480: optional control-plane bearer token; null = unauthenticated (open dev runtime). */
+    private final String bearerToken;
     private final HttpClient http = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build();
     private final ObjectMapper json = new ObjectMapper();
 
     public AgentControlClient(String runtimeUrl) {
+        this(runtimeUrl, null);
+    }
+
+    /**
+     * #5480: control-plane-aware construction. {@code bearerToken} is attached as
+     * {@code Authorization: Bearer <token>} on every register/ready/heartbeat/unregister call so the
+     * agent can authenticate against a runtime whose /agent/* plane is fail-closed
+     * ({@code -Deventmesh.security.adminToken}). Null or empty keeps the client unauthenticated.
+     */
+    public AgentControlClient(String runtimeUrl, String bearerToken) {
         this.runtimeUrl = runtimeUrl.replaceAll("/+$", "");
+        this.bearerToken = bearerToken == null || bearerToken.isEmpty() ? null : bearerToken;
+    }
+
+    /** #5480: the configured token, for callers that build their own transport requests. */
+    public String bearerToken() {
+        return bearerToken;
     }
 
     /** Register; returns the assigned agent-parent + client-reply-parent. */
@@ -91,13 +109,15 @@ public class AgentControlClient {
 
     private JsonNode post(String path, JsonNode body) {
         try {
-            HttpRequest req = HttpRequest.newBuilder()
+            HttpRequest.Builder req = HttpRequest.newBuilder()
                 .uri(URI.create(runtimeUrl + path))
                 .header("Content-Type", "application/json")
                 .timeout(Duration.ofSeconds(30))
-                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)))
-                .build();
-            HttpResponse<String> resp = http.send(req, HttpResponse.BodyHandlers.ofString());
+                .POST(HttpRequest.BodyPublishers.ofString(json.writeValueAsString(body)));
+            if (bearerToken != null) {
+                req.header("Authorization", "Bearer " + bearerToken); // #5480
+            }
+            HttpResponse<String> resp = http.send(req.build(), HttpResponse.BodyHandlers.ofString());
             if (resp.statusCode() >= 400) {
                 throw new RuntimeException("control " + path + " -> HTTP " + resp.statusCode() + ": " + resp.body());
             }

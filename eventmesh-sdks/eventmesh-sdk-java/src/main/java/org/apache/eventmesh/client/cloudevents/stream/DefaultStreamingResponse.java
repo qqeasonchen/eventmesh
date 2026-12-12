@@ -116,7 +116,18 @@ public class DefaultStreamingResponse implements StreamingResponse {
                                                  String sessionId, String agentId, String bodyJson,
                                                  int queueCapacity, Runnable onClose) {
         return start(baseUrl, mapper, "POST", "/session/stream/" + encode(sessionId), sessionId, agentId,
-            bodyJson, queueCapacity, onClose);
+            bodyJson, queueCapacity, onClose, null);
+    }
+
+    /**
+     * #5480: as {@link #start(String, ObjectMapper, String, String, String, int, Runnable)} but with
+     * an optional bearer token attached to the connection's {@code Authorization} header.
+     */
+    public static DefaultStreamingResponse start(String baseUrl, ObjectMapper mapper,
+                                                 String sessionId, String agentId, String bodyJson,
+                                                 int queueCapacity, Runnable onClose, String bearerToken) {
+        return start(baseUrl, mapper, "POST", "/session/stream/" + encode(sessionId), sessionId, agentId,
+            bodyJson, queueCapacity, onClose, bearerToken);
     }
 
     /**
@@ -125,12 +136,16 @@ public class DefaultStreamingResponse implements StreamingResponse {
      */
     private static DefaultStreamingResponse start(String baseUrl, ObjectMapper mapper, String method,
                                                   String path, String sessionId, String agentId,
-                                                  String bodyJson, int queueCapacity, Runnable onClose) {
+                                                  String bodyJson, int queueCapacity, Runnable onClose,
+                                                  String bearerToken) {
         int capacity = queueCapacity <= 0 ? DEFAULT_QUEUE_CAPACITY : queueCapacity;
         try {
             HttpURLConnection conn = (HttpURLConnection)
                 new java.net.URL(baseUrl + path).openConnection();
             conn.setRequestMethod(method);
+            if (bearerToken != null && !bearerToken.isEmpty()) {
+                conn.setRequestProperty("Authorization", "Bearer " + bearerToken);
+            }
             if (bodyJson != null) {
                 conn.setDoOutput(true);
                 conn.setRequestProperty("Content-Type", "application/json");
@@ -164,7 +179,18 @@ public class DefaultStreamingResponse implements StreamingResponse {
                                                           String sessionId, int queueCapacity,
                                                           Runnable onClose) {
         return start(baseUrl, mapper, "GET", "/session/subscribe/" + encode(sessionId), sessionId, sessionId,
-            null, queueCapacity, onClose);
+            null, queueCapacity, onClose, null);
+    }
+
+    /**
+     * #5480: as {@link #startSubscribe(String, ObjectMapper, String, int, Runnable)} but with an
+     * optional bearer token attached to the connection's {@code Authorization} header.
+     */
+    public static DefaultStreamingResponse startSubscribe(String baseUrl, ObjectMapper mapper,
+                                                          String sessionId, int queueCapacity,
+                                                          Runnable onClose, String bearerToken) {
+        return start(baseUrl, mapper, "GET", "/session/subscribe/" + encode(sessionId), sessionId, sessionId,
+            null, queueCapacity, onClose, bearerToken);
     }
 
     private static String encode(String s) {

@@ -28,6 +28,8 @@ public class CloudEventsClientBuilder {
      * to deriving from {@code runtimeUrl} (only works if the runtime serves WS on the traffic port,
      * which it normally does not — so set this explicitly for WS). */
     private String wsUrl;
+    /** #5480: optional bearer token for the runtime's gate / agent-session control plane. */
+    private String bearerToken;
 
     public CloudEventsClientBuilder runtimeUrl(String runtimeUrl) {
         this.runtimeUrl = runtimeUrl;
@@ -50,7 +52,18 @@ public class CloudEventsClientBuilder {
         return this;
     }
 
+    /**
+     * #5480: attach a bearer token to every HTTP / SSE / WebSocket call this client makes. Required
+     * when the runtime enforces authentication ({@code -Deventmesh.security.adminToken} for the
+     * agent/session control plane, the gate's {@code TokenAuthFilter} for the data plane). Null or
+     * empty keeps the client unauthenticated (open dev runtimes only).
+     */
+    public CloudEventsClientBuilder bearerToken(String bearerToken) {
+        this.bearerToken = bearerToken;
+        return this;
+    }
+
     public CloudEventsClient build() {
-        return new CloudEventsClient(runtimeUrl, clientId, pollIntervalMs, wsUrl);
+        return new CloudEventsClient(runtimeUrl, clientId, pollIntervalMs, wsUrl, bearerToken);
     }
 }

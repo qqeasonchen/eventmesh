@@ -438,10 +438,16 @@ public class UniHttpServer {
      */
     private void register(String path, GatedHandler handler, TargetResolver resolver) {
         server.createContext(path, exchange -> {
-            // #5454: the agent/session control plane has its own credential, checked before the
-            // data-plane gate (whose token must NOT grant control-plane access).
-            if (isControlPlanePath(exchange.getRequestURI().getPath()) && !checkAdminCredential(exchange)) {
-                return;
+            // #5454/#5480: the agent/session control plane has its own credential, checked before
+            // the data-plane gate (whose token must NOT grant control-plane access). The credential
+            // is either the administrative token (full control) or a per-client/agent identity-map
+            // credential (the principal is the bound clientId / agentId).
+            ControlPlaneCredential credential = null;
+            if (isControlPlanePath(exchange.getRequestURI().getPath())) {
+                credential = resolveControlPlaneCredential(exchange);
+                if (credential == null) {
+                    return;
+                }
             }
             long allowance = maxBodyBytes(exchange.getRequestURI().getPath());
             if (!tryReserveBytes(allowance)) {
